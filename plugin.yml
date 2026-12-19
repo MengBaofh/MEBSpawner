@@ -1,0 +1,14 @@
+name: MEBSpawner
+main: MengBao\MEBSpawner\Main
+version: 1.0.0
+api: 5.0.0
+load: POSTWORLD
+softdepend: [MEBForms, MEBMobAI, MEBWorldProtect]
+author: MengBao
+description: 可设置刷怪点的刷怪插件，支持原版生物与自定义生物
+# 命令由 Main.php 手动注册 SpawnCommand，勿在此声明 commands，
+# 否则 PMMP 会生成 PluginCommand 覆盖 label 并走 onCommand 默认实现
+permissions:
+  mebspawner.command:
+    description: 允许使用MEBSpawner指令
+    default: op

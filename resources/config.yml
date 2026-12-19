@@ -1,0 +1,73 @@
+# MEBSpawner 全局配置
+# 刷怪点数据保存在 spawn_points.yml
+
+# 维护检查间隔（tick，20 tick = 1 秒）：血条刷新、越界检查、范围粒子
+check-interval: 20
+
+# 全局刷怪总数上限（0 表示不限制）
+global-limit: 200
+
+# 是否在刷怪点周围绘制粒子圆环标识范围
+show-range: true
+
+# 是否在控制台输出刷怪调试信息
+debug: false
+
+# ===== 轨迹学习系统（Phase 1 录制 + Phase 2 匹配 + Phase 3 重放追击）=====
+# 只对 custom 类型刷怪点生效；原版点不参与
+learn:
+  # 学习总开关（同时控制轨迹录制与 Phase 3 重放；默认开启）
+  enabled: true
+  # 定时刷盘间隔（tick），0 表示不定时刷（逐条 append 已实时写盘）
+  flush-interval: 1200
+  # 是否输出采集调试日志
+  debug: false
+
+  # ---- 轨迹模仿 Phase 1：连续移动轨迹录制（需 learn.enabled 也为 true）----
+  # 记录玩家在 custom 刷怪点附近"怎么走"，供后续轨迹复刻追击使用
+  trajectory:
+    # 是否开启轨迹录制
+    enabled: true
+    # 路点采样间隔（tick，3≈0.15秒一个点，越小越精细但数据量越大）
+    sample-ticks: 3
+    # 观察半径（格）：玩家距刷怪点 半径+此值 以内才录制
+    observe-radius: 16.0
+    # 静止多久结束一条轨迹（tick，60=3秒）
+    idle-timeout: 60
+    # 单条轨迹最长时长（tick，600=30秒）
+    max-duration: 600
+    # 少于此路点数的轨迹不落盘（过滤无效轨迹）
+    min-points: 5
+    # 每个分组在内存中保留的最近轨迹数（落盘 JSONL 不受此限制）
+    max-per-group: 200
+    # 轨迹数据文件名（保存在插件数据目录）
+    data-file: learn_trajectories.jsonl
+
+    # ---- Phase 2：轨迹匹配与对齐参数 ----
+    # 匹配得分门槛（0~1），越高越严格；无轨迹达标则回退基础AI
+    match-min-score: 0.3
+    # 有效终点最小距离（格）：起终点比这更近时，用离起点最远的路点作方向基准
+    match-min-endpoint: 2.0
+    # 缩放范围：把轨迹拉到目标距离时的最小/最大倍率
+    match-min-scale: 0.25
+    match-max-scale: 4.0
+    # 参与匹配的最近轨迹数
+    match-candidates: 20
+
+    # ---- Phase 3：路线重放追击（需 learn.enabled + trajectory.enabled 也为 true）----
+    # 开启后：自定义生物锁定目标（玩家/村民等）时，按学习路线（含跳跃）复刻追击；
+    # 路线跑完/目标丢失后自动回退基础AI。
+    phase3:
+      enabled: true
+      # 沿路线移动速度
+      speed: 1.0
+      # 跳跃起跳速度（复刻上高台）
+      jump-height: 0.5
+      # 检测目标间隔（tick，20=1秒）
+      check-interval: 20
+      # 一轮路线跑完后的冷却（tick，60=3秒）
+      cooldown: 60
+      # 路点聚合间距（格）：越大动作越少、路线越粗糙
+      waypoint-spacing: 2.5
+      # 单条路线最多生成几个移动动作（动作队列容量上限）
+      max-waypoints: 8

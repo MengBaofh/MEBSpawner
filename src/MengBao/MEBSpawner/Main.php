@@ -1,0 +1,276 @@
+<?php
+
+declare(strict_types=1);
+
+namespace MengBao\MEBSpawner;
+
+use MengBao\MEBSpawner\Command\SpawnCommand;
+use MengBao\MEBSpawner\Config\SpawnPointManager;
+use MengBao\MEBSpawner\Form\FormFactory;
+use MengBao\MEBSpawner\Learn\TrajectoryMatcher;
+use MengBao\MEBSpawner\Learn\TrajectoryRecorder;
+use MengBao\MEBSpawner\Learn\TrajectoryStore;
+use MengBao\MEBSpawner\Spawner\MobFactory;
+use MengBao\MEBSpawner\Spawner\SpawnScheduler;
+use pocketmine\plugin\PluginBase;
+use pocketmine\scheduler\ClosureTask;
+use pocketmine\utils\Config;
+
+class Main extends PluginBase
+{
+    private static ?Main $instance = null;
+
+    private Config $config;
+    private Config $pointsConfig;
+    private SpawnPointManager $spawnPointManager;
+    private MobFactory $mobFactory;
+    private FormFactory $formFactory;
+    private ?SpawnScheduler $schedulerTask = null;
+
+    /** 轨迹学习总开关（learn.enabled），关闭时轨迹录制与 Phase3 均不启用 */
+    private bool $learnEnabled = false;
+
+    /** 轨迹模仿 Phase 1：连续移动轨迹录制与落盘 */
+    private ?TrajectoryStore $trajectoryStore = null;
+    private ?TrajectoryRecorder $trajectoryRecorder = null;
+    private ?TrajectoryMatcher $trajectoryMatcher = null;
+    private bool $trajectoryEnabled = false;
+
+    /** 轨迹模仿 Phase 3：路线重放追击 */
+    private bool $phase3Enabled = false;
+    private float $phase3Speed = 1.0;
+    private float $phase3JumpHeight = 0.5;
+    private int $phase3CheckInterval = 20;
+    private int $phase3Cooldown = 60;
+    private float $phase3WaypointSpacing = 2.5;
+    private int $phase3MaxWaypoints = 8;
+
+    public function onEnable(): void
+    {
+        self::$instance = $this;
+
+        $this->saveDefaultConfig();
+        $this->saveResource("spawn_points.yml");
+
+        $this->config = $this->getConfig();
+        $this->pointsConfig = new Config($this->getDataFolder() . "spawn_points.yml", Config::YAML);
+        $this->spawnPointManager = new SpawnPointManager($this->pointsConfig);
+        $this->mobFactory = new MobFactory();
+        $this->formFactory = new FormFactory($this);
+
+        // 注册命令
+        $this->getServer()->getCommandMap()->register("mebspawner", new SpawnCommand($this));
+
+        // 启动刷怪调度
+        $checkInterval = max(1, (int)$this->config->get("check-interval", 20));
+        $globalLimit = max(0, (int)$this->config->get("global-limit", 200));
+        $debug = (bool)$this->config->get("debug", false);
+        $showRange = (bool)$this->config->get("show-range", true);
+        $this->schedulerTask = new SpawnScheduler(
+            $this->spawnPointManager,
+            $this->mobFactory,
+            $checkInterval,
+            $globalLimit,
+            $debug,
+            $showRange
+        );
+        $this->getScheduler()->scheduleRepeatingTask($this->schedulerTask, 1);
+
+        // 轨迹学习系统（Phase 1 录制 + Phase 2 匹配 + Phase 3 重放）
+        $this->initLearning();
+
+        $typeCounts = $this->spawnPointManager->countByType();
+        $this->getLogger()->info(
+            "MEBSpawner 已启用，刷怪点: " . count($this->spawnPointManager->getAll()) .
+            " (原版 " . ($typeCounts['vanilla'] ?? 0) . " / 自定义AI " . ($typeCounts['custom'] ?? 0) . ")" .
+            "，学习: " . ($this->learnEnabled ? '开启' : '关闭') .
+            "，轨迹录制: " . ($this->trajectoryEnabled ? '开启' : '关闭')
+        );
+    }
+
+    /**
+     * 初始化轨迹学习系统：读总开关，注册轨迹录制与定时刷盘
+     */
+    private function initLearning(): void
+    {
+        $this->learnEnabled = (bool)$this->config->getNested("learn.enabled", true);
+        if (!$this->learnEnabled) {
+            return;
+        }
+
+        $learnDebug = (bool)$this->config->getNested("learn.debug", false);
+
+        // Phase 1 录制 + Phase 2 匹配 + Phase 3 重放参数
+        $this->initTrajectory($learnDebug);
+
+        // 定时刷盘（TrajectoryStore 逐条 append 已实时写盘，这里只清缓冲计数）
+        $flushInterval = (int)$this->config->getNested("learn.flush-interval", 1200);
+        if ($flushInterval > 0) {
+            $trajStore = $this->trajectoryStore;
+            $this->getScheduler()->scheduleRepeatingTask(new ClosureTask(
+                function () use ($trajStore): void {
+                    $trajStore?->flush();
+                }
+            ), $flushInterval);
+        }
+    }
+
+    /**
+     * 初始化轨迹录制（Phase 1）
+     * 依赖 learn.enabled 总开关，并受 learn.trajectory.enabled 单独控制
+     */
+    private function initTrajectory(bool $learnDebug): void
+    {
+        $this->trajectoryEnabled = (bool)$this->config->getNested("learn.trajectory.enabled", false);
+        if (!$this->trajectoryEnabled) {
+            return;
+        }
+
+        $trajFile = $this->getDataFolder() . (string)$this->config->getNested(
+            "learn.trajectory.data-file",
+            "learn_trajectories.jsonl"
+        );
+        $maxTraj = max(1, (int)$this->config->getNested("learn.trajectory.max-per-group", 200));
+        $this->trajectoryStore = new TrajectoryStore($trajFile, $maxTraj, $learnDebug);
+
+        $sampleTicks = max(1, (int)$this->config->getNested("learn.trajectory.sample-ticks", 3));
+        $observeRadius = max(0.0, (float)$this->config->getNested("learn.trajectory.observe-radius", 16.0));
+        $idleTimeout = max($sampleTicks + 1, (int)$this->config->getNested("learn.trajectory.idle-timeout", 60));
+        $maxDuration = max($idleTimeout + 1, (int)$this->config->getNested("learn.trajectory.max-duration", 600));
+        $minPoints = max(2, (int)$this->config->getNested("learn.trajectory.min-points", 5));
+
+        $this->trajectoryRecorder = new TrajectoryRecorder(
+            $this,
+            $this->spawnPointManager,
+            $this->trajectoryStore,
+            $sampleTicks,
+            $observeRadius,
+            $idleTimeout,
+            $maxDuration,
+            $minPoints,
+            $learnDebug
+        );
+        $this->getServer()->getPluginManager()->registerEvents($this->trajectoryRecorder, $this);
+
+        // Phase 2：轨迹匹配与对齐器
+        $matchMinScore = (float)$this->config->getNested("learn.trajectory.match-min-score", 0.3);
+        $matchMinEndpoint = max(0.5, (float)$this->config->getNested("learn.trajectory.match-min-endpoint", 2.0));
+        $matchMinScale = max(0.05, (float)$this->config->getNested("learn.trajectory.match-min-scale", 0.25));
+        $matchMaxScale = max($matchMinScale, (float)$this->config->getNested("learn.trajectory.match-max-scale", 4.0));
+        $matchCandidates = max(1, (int)$this->config->getNested("learn.trajectory.match-candidates", 20));
+        $this->trajectoryMatcher = new TrajectoryMatcher(
+            $this->trajectoryStore,
+            $matchMinScore,
+            $matchMinEndpoint,
+            $matchMinScale,
+            $matchMaxScale,
+            $matchCandidates
+        );
+
+        // Phase 3：路线重放追击参数
+        $this->phase3Enabled = (bool)$this->config->getNested("learn.trajectory.phase3.enabled", false);
+        $this->phase3Speed = max(0.1, (float)$this->config->getNested("learn.trajectory.phase3.speed", 1.0));
+        $this->phase3JumpHeight = max(0.1, (float)$this->config->getNested("learn.trajectory.phase3.jump-height", 0.5));
+        $this->phase3CheckInterval = max(1, (int)$this->config->getNested("learn.trajectory.phase3.check-interval", 20));
+        $this->phase3Cooldown = max(1, (int)$this->config->getNested("learn.trajectory.phase3.cooldown", 60));
+        $this->phase3WaypointSpacing = max(0.5, (float)$this->config->getNested("learn.trajectory.phase3.waypoint-spacing", 2.5));
+        $this->phase3MaxWaypoints = max(2, (int)$this->config->getNested("learn.trajectory.phase3.max-waypoints", 8));
+    }
+
+    public function onDisable(): void
+    {
+        if ($this->trajectoryStore !== null) {
+            $this->trajectoryStore->flush();
+        }
+        if ($this->schedulerTask !== null) {
+            $this->schedulerTask->getHandler()?->cancel();
+            $this->schedulerTask = null;
+        }
+        self::$instance = null;
+    }
+
+    public static function getInstance(): ?Main
+    {
+        return self::$instance;
+    }
+
+    public function getSpawnPointManager(): SpawnPointManager
+    {
+        return $this->spawnPointManager;
+    }
+
+    public function getMobFactory(): MobFactory
+    {
+        return $this->mobFactory;
+    }
+
+    public function getFormFactory(): FormFactory
+    {
+        return $this->formFactory;
+    }
+
+    public function getSchedulerTask(): ?SpawnScheduler
+    {
+        return $this->schedulerTask;
+    }
+
+    public function isLearnEnabled(): bool
+    {
+        return $this->learnEnabled;
+    }
+
+    public function isTrajectoryEnabled(): bool
+    {
+        return $this->trajectoryEnabled;
+    }
+
+    public function getTrajectoryStore(): ?TrajectoryStore
+    {
+        return $this->trajectoryStore;
+    }
+
+    public function getTrajectoryRecorder(): ?TrajectoryRecorder
+    {
+        return $this->trajectoryRecorder;
+    }
+
+    public function getTrajectoryMatcher(): ?TrajectoryMatcher
+    {
+        return $this->trajectoryMatcher;
+    }
+
+    public function isPhase3Enabled(): bool
+    {
+        return $this->phase3Enabled;
+    }
+
+    public function getPhase3Speed(): float
+    {
+        return $this->phase3Speed;
+    }
+
+    public function getPhase3JumpHeight(): float
+    {
+        return $this->phase3JumpHeight;
+    }
+
+    public function getPhase3CheckInterval(): int
+    {
+        return $this->phase3CheckInterval;
+    }
+
+    public function getPhase3Cooldown(): int
+    {
+        return $this->phase3Cooldown;
+    }
+
+    public function getPhase3WaypointSpacing(): float
+    {
+        return $this->phase3WaypointSpacing;
+    }
+
+    public function getPhase3MaxWaypoints(): int
+    {
+        return $this->phase3MaxWaypoints;
+    }
+}
