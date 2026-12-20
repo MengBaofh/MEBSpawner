@@ -7,6 +7,7 @@ namespace MengBao\MEBSpawner;
 use MengBao\MEBSpawner\Command\SpawnCommand;
 use MengBao\MEBSpawner\Config\SpawnPointManager;
 use MengBao\MEBSpawner\Form\FormFactory;
+use MengBao\MEBSpawner\Learn\RouteCoordinator;
 use MengBao\MEBSpawner\Learn\TrajectoryMatcher;
 use MengBao\MEBSpawner\Learn\TrajectoryRecorder;
 use MengBao\MEBSpawner\Learn\TrajectoryStore;
@@ -44,6 +45,8 @@ class Main extends PluginBase
     private int $phase3Cooldown = 60;
     private float $phase3WaypointSpacing = 2.5;
     private int $phase3MaxWaypoints = 8;
+    /** 集中协调器每 tick 最多处理的目标组数（削峰） */
+    private int $phase3MaxGroupsPerTick = 8;
 
     public function onEnable(): void
     {
@@ -175,10 +178,23 @@ class Main extends PluginBase
         $this->phase3Cooldown = max(1, (int)$this->config->getNested("learn.trajectory.phase3.cooldown", 60));
         $this->phase3WaypointSpacing = max(0.5, (float)$this->config->getNested("learn.trajectory.phase3.waypoint-spacing", 2.5));
         $this->phase3MaxWaypoints = max(2, (int)$this->config->getNested("learn.trajectory.phase3.max-waypoints", 8));
+        $this->phase3MaxGroupsPerTick = max(1, (int)$this->config->getNested("learn.trajectory.phase3.max-groups-per-tick", 8));
+
+        // Phase 3 集中协调器：目标驱动，同目标同方向共享一次轨迹筛选（可选关闭回退到单体模式）
+        $coordinated = (bool)$this->config->getNested("learn.trajectory.phase3.coordinated", true);
+        if ($this->phase3Enabled && $coordinated) {
+            RouteCoordinator::init($this->trajectoryMatcher, $this->phase3MaxGroupsPerTick, $learnDebug);
+            $this->getScheduler()->scheduleRepeatingTask(new ClosureTask(
+                function (): void {
+                    RouteCoordinator::getInstance()?->tick();
+                }
+            ), 1); // 每 tick 收集报名、分帧削峰
+        }
     }
 
     public function onDisable(): void
     {
+        RouteCoordinator::shutdown();
         if ($this->trajectoryStore !== null) {
             $this->trajectoryStore->flush();
         }
@@ -272,5 +288,15 @@ class Main extends PluginBase
     public function getPhase3MaxWaypoints(): int
     {
         return $this->phase3MaxWaypoints;
+    }
+
+    public function getPhase3MaxGroupsPerTick(): int
+    {
+        return $this->phase3MaxGroupsPerTick;
+    }
+
+    public function getRouteCoordinator(): ?RouteCoordinator
+    {
+        return RouteCoordinator::getInstance();
     }
 }

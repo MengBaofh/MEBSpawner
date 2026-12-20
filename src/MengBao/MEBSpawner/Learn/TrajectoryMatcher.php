@@ -29,7 +29,8 @@ final class TrajectoryMatcher
     ) {}
 
     /**
-     * 在分组内找最匹配轨迹并对齐到目标
+     * 在分组内找最匹配轨迹并对齐到目标（完整流程 = pick + alignTo）。
+     * 供命令预览 / 单体独立使用；集中协调器走 pick + alignTo 以共享筛选结果。
      *
      * @return array{
      *   trajectory: Trajectory,
@@ -41,6 +42,44 @@ final class TrajectoryMatcher
      * }|null 无合适轨迹时返回 null
      */
     public function match(
+        string $group,
+        float $mx, float $my, float $mz,
+        float $tx, float $ty, float $tz
+    ): ?array {
+        $picked = $this->pick($group, $mx, $my, $mz, $tx, $ty, $tz);
+        if ($picked === null) {
+            return null;
+        }
+        $points = $this->alignTo(
+            $picked['trajectory'],
+            (int)$picked['endpoint_index'],
+            $mx, $my, $mz,
+            $tx, $ty, $tz
+        );
+        return [
+            'trajectory' => $picked['trajectory'],
+            'score' => $picked['score'],
+            'angle_deg' => round(rad2deg($picked['angle']), 1),
+            'scale' => $picked['scale'],
+            'endpoint_index' => (int)$picked['endpoint_index'],
+            'points' => $points,
+        ];
+    }
+
+    /**
+     * 重活：只在分组内筛选"选哪条轨迹"，不做坐标对齐。
+     * 同一目标 / 同一方向的一组怪只需执行一次，结果（轨迹 + 有效终点 + 得分）
+     * 可共享给组内每只怪，各怪再用 alignTo 按自己的位置对齐。
+     *
+     * @return array{
+     *   trajectory: Trajectory,
+     *   score: float,
+     *   angle: float,
+     *   scale: float,
+     *   endpoint_index: int
+     * }|null 无合适轨迹时返回 null
+     */
+    public function pick(
         string $group,
         float $mx, float $my, float $mz,
         float $tx, float $ty, float $tz
@@ -72,25 +111,53 @@ final class TrajectoryMatcher
             return null;
         }
 
-        /** @var Trajectory $traj */
-        $traj = $best['traj'];
-        $aligned = $this->align(
-            $traj,
-            (int)$best['endpoint_index'],
-            $mx, $my, $mz,
-            $ty,
-            (float)$best['angle'],
-            (float)$best['scale']
-        );
-
         return [
-            'trajectory' => $traj,
+            'trajectory' => $best['traj'],
             'score' => round($best['score'], 4),
-            'angle_deg' => round(rad2deg($best['angle']), 1),
-            'scale' => round($best['scale'], 3),
+            'angle' => $best['angle'],
+            'scale' => $best['scale'],
             'endpoint_index' => (int)$best['endpoint_index'],
-            'points' => $aligned,
         ];
+    }
+
+    /**
+     * 轻活：把已选中的轨迹按"某只怪自己的位置 → 目标"对齐成路点。
+     * 角度/缩放按本怪与目标重新计算（所以同组共享 pick 结果也不会跑偏方向）；
+     * 真正昂贵的候选筛选不在这里，可安全地对每只怪各调一次。
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function alignTo(
+        Trajectory $traj,
+        int $endpointIndex,
+        float $mx, float $my, float $mz,
+        float $tx, float $ty, float $tz
+    ): array {
+        $points = $traj->getPoints();
+        $n = count($points);
+        if ($n < 2) {
+            return [];
+        }
+        $sx = (float)($points[0]['x'] ?? 0);
+        $sz = (float)($points[0]['z'] ?? 0);
+        $endIdx = ($endpointIndex >= 0 && $endpointIndex < $n) ? $endpointIndex : $n - 1;
+        $ex = (float)($points[$endIdx]['x'] ?? 0);
+        $ez = (float)($points[$endIdx]['z'] ?? 0);
+        $dx = $ex - $sx;
+        $dz = $ez - $sz;
+        $dlen = sqrt($dx * $dx + $dz * $dz);
+        $vx = $tx - $mx;
+        $vz = $tz - $mz;
+        $vlen = sqrt($vx * $vx + $vz * $vz);
+        if ($dlen < 1e-6 || $vlen < 1e-6) {
+            return [];
+        }
+
+        // 与 evaluate 中相同的角度/缩放公式，保证 match 与 pick+alignTo 结果一致
+        $angle = atan2($vz, $vx) - atan2($dz, $dx);
+        $scale = max($this->minScale, min($this->maxScale, $vlen / $dlen));
+
+        return $this->align($traj, $endIdx, $mx, $my, $mz, $ty, $angle, $scale);
     }
 
     /**

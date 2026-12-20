@@ -71,3 +71,8 @@ learn:
       waypoint-spacing: 2.5
       # 单条路线最多生成几个移动动作（动作队列容量上限）
       max-waypoints: 8
+      # 集中式寻路调度：同目标同方向的怪共享一次轨迹筛选，避免每只怪重复计算
+      # true = 目标驱动（推荐，怪多时明显更省）；false = 每只怪各自筛选（旧行为）
+      coordinated: true
+      # 集中调度每 tick 最多处理多少个目标组（削峰，防止单 tick 计算尖峰）
+      max-groups-per-tick: 8

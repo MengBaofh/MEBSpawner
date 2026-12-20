@@ -37,6 +37,9 @@ final class RouteReplayBehavior extends LearnedBehavior
     private ?Entity $target = null;
     private ?string $currentRouteId = null;
 
+    /** 已向协调器报名、等待本轮统一处理（避免重复报名） */
+    private bool $pending = false;
+
     public function __construct(
         AIEntity $entity,
         private TrajectoryMatcher $matcher,
@@ -52,6 +55,12 @@ final class RouteReplayBehavior extends LearnedBehavior
         parent::__construct($entity);
         // 动作队列默认容量 10，路线动作可能接近上限；适当提高
         $entity->setMaxActionQueueSize(max(10, $maxWaypoints + 2));
+
+        // 随机相位错峰：避免同一批生成的怪在同一 tick 集中报名/计算
+        $this->checkCounter = $checkInterval > 1 ? mt_rand(1, $checkInterval) : 1;
+
+        // 注册到集中协调器：由它聚合同目标同方向的怪，共享轨迹筛选
+        RouteCoordinator::getInstance()?->register($this);
     }
 
     public function getName(): string
@@ -62,18 +71,32 @@ final class RouteReplayBehavior extends LearnedBehavior
     public function update(): void
     {
         if ($this->entity->isClosed() || !$this->entity->isAlive()) {
+            RouteCoordinator::getInstance()?->unregister($this->entity->getId());
             return;
         }
 
         switch ($this->state) {
             case self::ST_IDLE:
+                // 不再各自筛选轨迹，改为向协调器报名；由它按目标+方向聚合后统一处理
                 if (--$this->checkCounter <= 0) {
                     $this->checkCounter = $this->checkInterval;
-                    $this->tryStartReplay();
+                    $coordinator = RouteCoordinator::getInstance();
+                    if ($coordinator !== null) {
+                        // 集中模式：报名，由协调器按目标聚合同组怪共享筛选
+                        if (!$this->pending) {
+                            $this->pending = true;
+                            $coordinator->submit($this);
+                        }
+                    } else {
+                        // 回退单体模式（coordinated: false）：自己筛选并对齐
+                        $this->tryStartReplaySolo();
+                    }
                 }
                 break;
 
             case self::ST_REPLAY:
+                // 基础行为(0)每 tick 先写状态，学习行为(20)后写覆盖：重放期间须持续上报
+                $this->entity->setAIStateLabel('§b寻路中');
                 $this->replayTicks++;
                 $queueDone = $this->entity->getActionQueueSize() === 0
                     && $this->entity->getCurrentAction() === null;
@@ -98,8 +121,8 @@ final class RouteReplayBehavior extends LearnedBehavior
         }
     }
 
-    /** 待机时：取基础行为已锁定的目标，匹配路线，注入动作队列 */
-    private function tryStartReplay(): void
+    /** 回退单体模式：协调器未启用时，自己先 pick 再 alignTo（保留旧行为） */
+    private function tryStartReplaySolo(): void
     {
         $target = $this->findTarget();
         if ($target === null) {
@@ -107,32 +130,80 @@ final class RouteReplayBehavior extends LearnedBehavior
         }
         $pos = $this->entity->getPosition();
         $tpos = $target->getPosition();
-        $result = $this->matcher->match(
+        $picked = $this->matcher->pick(
             $this->groupKey,
             $pos->x, $pos->y, $pos->z,
             $tpos->x, $tpos->y, $tpos->z
         );
-        if ($result === null) {
-            return; // 无合适轨迹，保持基础行为
-        }
-
-        $actions = $this->buildActions($result['points'], (int)$result['endpoint_index']);
-        if (count($actions) < 2) {
+        if ($picked === null) {
             return;
+        }
+        $points = $this->matcher->alignTo(
+            $picked['trajectory'],
+            (int)$picked['endpoint_index'],
+            $pos->x, $pos->y, $pos->z,
+            $tpos->x, $tpos->y, $tpos->z
+        );
+        $this->applyReplay($points, (int)$picked['endpoint_index'], $target, $picked['trajectory']->getId(), (float)$picked['score']);
+    }
+
+    // ---------- 供 RouteCoordinator 调用的公开接口 ----------
+
+    /** 本行为所属实体 */
+    public function getEntity(): AIEntity
+    {
+        return $this->entity;
+    }
+
+    /** 本行为的学习分组键 */
+    public function getGroupKey(): string
+    {
+        return $this->groupKey;
+    }
+
+    /** 取当前攻击目标（协调器用它按目标聚合） */
+    public function getRoutingTarget(): ?Entity
+    {
+        return $this->findTarget();
+    }
+
+    /** 本轮报名未命中轨迹：退回待机，等下一轮 */
+    public function markNotPending(): void
+    {
+        $this->pending = false;
+    }
+
+    /**
+     * 协调器已为本怪选好轨迹并对齐：把路点转成动作注入队列，进入重放状态。
+     *
+     * @param array<int, array<string, mixed>> $points 已按本怪位置对齐的路点
+     * @param int $endpointIndex 有效终点索引
+     * @param Entity $target 本怪锁定的目标
+     * @param string $routeId 选中的轨迹 ID（统计/调试）
+     * @param float $score 匹配得分（调试）
+     */
+    public function applyReplay(array $points, int $endpointIndex, Entity $target, string $routeId, float $score): void
+    {
+        $this->pending = false;
+        $actions = $this->buildActions($points, $endpointIndex);
+        if (count($actions) < 2) {
+            return; // 路线太短，保持基础行为
         }
 
         $this->entity->clearActions();
         $this->entity->addActions($actions);
         $this->target = $target;
-        $this->currentRouteId = $result['trajectory']->getId();
+        $this->currentRouteId = $routeId;
         $this->replayTicks = 0;
         $this->state = self::ST_REPLAY;
 
-        $server = Server::getInstance();
-        if ($server !== null && $this->isDebug()) {
-            $server->getLogger()->info(
-                "[MEBSpawner-Route] 开始重放 {$this->currentRouteId} → "
-                . count($actions) . " 动作 (score={$result['score']})"
+        // 头顶状态：学习行为优先级高于基础行为，覆盖显示"寻路中"
+        $this->entity->setAIStateLabel('§b寻路中');
+
+        if ($this->isDebug()) {
+            Server::getInstance()->getLogger()->info(
+                "[MEBSpawner-Route] 开始重放 {$routeId} → "
+                . count($actions) . " 动作 (score={$score})"
             );
         }
     }

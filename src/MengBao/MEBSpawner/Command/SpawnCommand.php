@@ -455,6 +455,20 @@ final class SpawnCommand extends Command
         $sender->sendMessage(Style::kv('路点间距', (string)$this->plugin->getPhase3WaypointSpacing())
             . Style::DIM . ' | ' . Style::kv('最多动作', (string)$this->plugin->getPhase3MaxWaypoints()));
 
+        $coordinator = $this->plugin->getRouteCoordinator();
+        if ($coordinator !== null) {
+            $st = $coordinator->getStats();
+            $sender->sendMessage(Style::KEY . '集中调度' . Style::DIM . ': ' . Style::VAL . '目标驱动'
+                . Style::DIM . ' | ' . Style::kv('注册怪', (string)$st['registered'])
+                . Style::DIM . ' | ' . Style::kv('待处理', (string)$st['pending'])
+                . Style::DIM . ' | ' . Style::kv('每tick上限', (string)$st['max_groups_per_tick']));
+            $sender->sendMessage(Style::DIM . '  筛选 '
+                . (string)$st['selects'] . ' 次 → 注入 ' . (string)$st['applied'] . ' 次'
+                . ' | 上轮目标组 ' . (string)$st['last_groups']);
+        } else {
+            $sender->sendMessage(Style::KEY . '集中调度' . Style::DIM . ': ' . Style::VAL_ALT . '关闭（单体模式）');
+        }
+
         if (!$this->plugin->isPhase3Enabled()) {
             $sender->sendMessage(Style::DIM . '开启方法：config.yml → learn.trajectory.phase3.enabled: true，然后重启服务器');
         } else {

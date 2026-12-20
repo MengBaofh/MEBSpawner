@@ -12,6 +12,7 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 
 - **两套刷怪点**：原版生物 / 自定义AI生物严格分流，互不混刷，各自独立配置间隔、上限、越界策略与半径。
 - **轨迹学习**：录制 → 匹配 → 复刻三段式，相似路线自动覆盖，越用越聪明，无需手写任何 AI 脚本。
+- **目标驱动调度**：多只怪追同一目标时只筛选一次轨迹、按各自位置对齐，怪越多越省；并自动错峰削峰，避免卡顿。
 - **智能回退**：没有学到合适路线或目标丢失时，自动回到基础 AI 追击，不会呆在原地。
 - **开箱即用**：命令 + GUI 双通道管理，秒级刷怪间隔，血条、范围粒子、越界处理一应俱全。
 
@@ -21,7 +22,7 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 
 - 原版生物：使用本核心内置的 `zombie`、`villager`、`squid`
 - 自定义AI生物：安装 MEBMobAI 后，可用其注册的生物 ID（`zombie`/`bat`/`villager` → `MEBZombie`/`MEBBat`/`MEBVillager`）
-- **血条显示**：由 MEBMobAI 统一提供（需装 MEBMobAI，开关在其 `config.yml` → `health-bar`）
+- **血条与状态**：由 MEBMobAI 统一提供（需装 MEBMobAI，开关在其 `config.yml` → `health-bar` / `health-bar-state`）
 - **GUI**：需安装 MEBForms（未安装时 `/mebsp gui` 会提示，命令仍可用）
 - **轨迹学习**：需安装 MEBMobAI 才能刷自定义AI生物；总开关在本插件 `config.yml` → `learn.enabled`
 
@@ -37,18 +38,29 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 | **Phase 2 · 匹配** | 生物锁定目标后，用自己的位置和目标位置检索最匹配的已学路线（旋转 / 缩放 / 平移对齐，含垂直方向判定）。得分达标才采用，否则回退基础 AI。 |
 | **Phase 3 · 复刻追击** | 按匹配到的路线逐点追击，含跳跃动作以翻越地形。路线跑完、目标丢失或超时后自动回退基础 AI 并进入冷却。 |
 
+### 目标驱动调度（Phase 3 性能核心）
+
+多只怪同时追一个目标时，不再每只怪各自把全部轨迹筛一遍：
+
+- 每只怪仍按自己的检测间隔（带随机错峰）报名；
+- 协调器按 **目标 + 方向** 把怪分组，同组只做 **一次** 轨迹筛选；
+- 每只怪按自己的位置对齐后各自追击，方向不会跑偏；
+- 每 tick 处理的组数有上限，进一步削峰。
+
+效果：筛选次数从「怪数 × 候选轨迹数」降到「目标组数 × 候选轨迹数」，怪越多越明显。可在配置里关闭回退到旧的单体模式。
+
 ### 快速上手
 
 1. 用 `/mebsp create ... custom` 建一个自定义AI刷怪点，并确认该点有怪在刷。
 2. 你自己在该点附近**沿想让怪学的路线走动**（上高台、绕障碍等），走到离开范围或静止 3 秒即结束一条录制。
 3. `/mebsp traj` 确认轨迹已落盘（轨迹数 > 0）。
-4. 之后该点的怪锁定目标时，会按学到的路线复刻追击；`/mebsp trajphase3` 查看重放状态。
+4. 之后该点的怪锁定目标时，会按学到的路线复刻追击；`/mebsp trajphase3` 查看重放状态与调度统计。
 
 ### 观测命令
 
 - `/mebsp traj [分组键]`：查看轨迹录制统计
 - `/mebsp trajmatch [分组键]`：查看轨迹匹配情况
-- `/mebsp trajphase3`：查看 Phase3 重放状态
+- `/mebsp trajphase3`：查看 Phase3 重放状态与集中调度统计（注册怪数、筛选/注入次数）
 
 ## 两套刷怪点
 
@@ -83,7 +95,7 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 | 命令 | 说明 |
 |------|------|
 | `/mebsp` 或 `/mebsp gui` | 打开图形界面（需 MEBForms） |
-| `/mebsp create [名称] [半径] [上限] [间隔秒] [越界策略] [类型]` | 当前位置建点，类型=`vanilla`\|`custom` |
+| `/mebsp create [名称] [半径] [上限] [间隔秒] [越界策略] [类型]` | 当前位置建点，类型=`vanilla` 或 `custom` |
 | `/mebsp list` | 列出所有刷怪点（含类型） |
 | `/mebsp info <ID>` | 查看详情（含类型） |
 | `/mebsp bounds <ID> <kill\|teleport\|none>` | 设置越界策略 |
@@ -91,12 +103,13 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 | `/mebsp settype <ID> <vanilla\|custom>` | 切换刷怪点类型（清除旧生物） |
 | `/mebsp traj [分组键]` | 查看轨迹录制统计 |
 | `/mebsp trajmatch [分组键]` | 查看轨迹匹配情况 |
-| `/mebsp trajphase3` | 查看 Phase3 重放状态 |
+| `/mebsp trajphase3` | 查看 Phase3 重放状态与调度统计 |
 | `/mebsp remove <ID>` | 删除刷怪点（同时清怪） |
 | `/mebsp tp <ID>` | 传送到刷怪点 |
 | `/mebsp reload` | 重载配置 |
 
 示例：
+
 - 原版点：`/mebsp create 森林 8 10 5 teleport vanilla`
 - 自定义AI点：`/mebsp create 试炼场 8 10 5 kill custom`
 
@@ -123,6 +136,8 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 - `learn.trajectory.max-per-group` / `data-file`：内存保留轨迹数与落盘文件名
 - `learn.trajectory.match-min-score` / `match-min-endpoint` / `match-min-scale` / `match-max-scale` / `match-candidates`：Phase2 匹配参数（调低 `match-min-score` 更容易触发复刻）
 - `learn.trajectory.phase3.enabled` / `speed` / `jump-height` / `check-interval` / `cooldown` / `waypoint-spacing` / `max-waypoints`：Phase3 重放参数
+- `learn.trajectory.phase3.coordinated`：目标驱动集中调度开关（默认 true，怪多时更省）
+- `learn.trajectory.phase3.max-groups-per-tick`：集中调度每 tick 最多处理的组数（默认 8，削峰）
 
 `spawn_points.yml`：刷怪点数据，由命令/GUI 自动维护，无需手动编辑。
 
@@ -130,6 +145,7 @@ PocketMine-MP 5 刷怪点插件，支持**原版 / 自定义AI**两套刷怪点�
 
 - **秒间隔**：每个点按自己 `interval`（秒）独立计时补怪，每次最多补 1 只。
 - **血量显示**：由 MEBMobAI 的 `HealthBarManager` 统一维护，头顶常显 `❤ 当前/最大`。
+- **状态提示**：由 MEBMobAI 在血条下方显示当前 AI 状态（寻路中 / 追击 / 巡逻 / 逃跑 / 愤怒），开关在其 `config.yml` → `health-bar-state`。
 - **越界处理**：按水平距离判定，走出半径按策略死亡/传送/不处理。
 - **范围标识**：红色粒子圆环标识半径（无玩家时不绘制）。
 - **停用/删点清场**：停用或删除刷怪点时，该点所有生物一并清除。
