@@ -82,7 +82,8 @@ final class TrajectoryMatcher
     public function pick(
         string $group,
         float $mx, float $my, float $mz,
-        float $tx, float $ty, float $tz
+        float $tx, float $ty, float $tz,
+        array $excludeIds = []
     ): ?array {
         $vx = $tx - $mx;
         $vz = $tz - $mz;
@@ -94,9 +95,14 @@ final class TrajectoryMatcher
         // 目标与怪的高度差：>0 表示目标在上方（需要上高台路线），<0 表示在下方
         $targetRise = $ty - $my;
 
+        $exclude = array_fill_keys($excludeIds, true);
         $best = null;
         $bestScore = -1.0;
         foreach ($this->store->recent($group, $this->candidates) as $traj) {
+            // 跳过被拉黑的路线（卡住自动换路线）
+            if (isset($exclude[$traj->getId()])) {
+                continue;
+            }
             $candidate = $this->evaluate($traj, $mx, $mz, $vx, $vz, $vlen, $targetRise);
             if ($candidate === null) {
                 continue;

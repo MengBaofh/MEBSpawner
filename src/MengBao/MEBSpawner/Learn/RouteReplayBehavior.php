@@ -40,6 +40,19 @@ final class RouteReplayBehavior extends LearnedBehavior
     /** 已向协调器报名、等待本轮统一处理（避免重复报名） */
     private bool $pending = false;
 
+    // 卡住自动换路线
+    private bool $stuckSwitchEnabled = true;
+    private int $stuckCheckTicks = 60;
+    private float $stuckMinMove = 0.5;
+    private int $stuckBlacklistTicks = 600;
+    private int $stuckMaxBlacklist = 4;
+    /** @var array<string, int> routeId => 解禁 tick */
+    private array $routeBlacklist = [];
+    private int $stuckCheckCounter = 0;
+    private ?Vector3 $lastStuckPos = null;
+    /** 卡住后强制走单体重选（带排除列表），不参与集中调度 */
+    private bool $forceSolo = false;
+
     public function __construct(
         AIEntity $entity,
         private TrajectoryMatcher $matcher,
@@ -50,11 +63,23 @@ final class RouteReplayBehavior extends LearnedBehavior
         private int $cooldownTicks = 60,
         private int $maxReplayTicks = 400,
         private float $waypointSpacing = 2.5,
-        private int $maxWaypoints = 8
+        private int $maxWaypoints = 8,
+        bool $stuckSwitchEnabled = true,
+        int $stuckCheckTicks = 60,
+        float $stuckMinMove = 0.5,
+        int $stuckBlacklistTicks = 600,
+        int $stuckMaxBlacklist = 4
     ) {
         parent::__construct($entity);
         // 动作队列默认容量 10，路线动作可能接近上限；适当提高
         $entity->setMaxActionQueueSize(max(10, $maxWaypoints + 2));
+
+        $this->stuckSwitchEnabled = $stuckSwitchEnabled;
+        $this->stuckCheckTicks = max(20, $stuckCheckTicks);
+        $this->stuckMinMove = max(0.05, $stuckMinMove);
+        $this->stuckBlacklistTicks = max(0, $stuckBlacklistTicks);
+        $this->stuckMaxBlacklist = max(1, $stuckMaxBlacklist);
+        $this->stuckCheckCounter = $this->stuckCheckTicks;
 
         // 随机相位错峰：避免同一批生成的怪在同一 tick 集中报名/计算
         $this->checkCounter = $checkInterval > 1 ? mt_rand(1, $checkInterval) : 1;
@@ -80,6 +105,12 @@ final class RouteReplayBehavior extends LearnedBehavior
                 // 不再各自筛选轨迹，改为向协调器报名；由它按目标+方向聚合后统一处理
                 if (--$this->checkCounter <= 0) {
                     $this->checkCounter = $this->checkInterval;
+                    // 卡住后强制走单体重选：带排除列表选一条新路线，不参与集中调度
+                    if ($this->forceSolo) {
+                        $this->forceSolo = false;
+                        $this->tryStartReplaySolo();
+                        break;
+                    }
                     $coordinator = RouteCoordinator::getInstance();
                     if ($coordinator !== null) {
                         // 集中模式：报名，由协调器按目标聚合同组怪共享筛选
@@ -98,6 +129,10 @@ final class RouteReplayBehavior extends LearnedBehavior
                 // 基础行为(0)每 tick 先写状态，学习行为(20)后写覆盖：重放期间须持续上报
                 $this->entity->setAIStateLabel('§b寻路中');
                 $this->replayTicks++;
+                // 卡住检测：长时间原地不动则拉黑当前路线，换一条重选
+                if ($this->stuckSwitchEnabled && $this->checkStuck()) {
+                    break;
+                }
                 $queueDone = $this->entity->getActionQueueSize() === 0
                     && $this->entity->getCurrentAction() === null;
                 $targetLost = $this->target === null
@@ -121,6 +156,78 @@ final class RouteReplayBehavior extends LearnedBehavior
         }
     }
 
+    /**
+     * 卡住检测：每 stuckCheckTicks 采样一次位置，水平位移小于 stuckMinMove 视为停滞。
+     * 停滞时把当前路线拉黑（带解禁 tick），清队列、标记强制单体重选，进入冷却。
+     *
+     * @return bool 是否判定为卡住并已处理
+     */
+    private function checkStuck(): bool
+    {
+        if (--$this->stuckCheckCounter > 0) {
+            return false;
+        }
+        $this->stuckCheckCounter = $this->stuckCheckTicks;
+        $now = Server::getInstance()->getTick();
+
+        $pos = $this->entity->getPosition();
+        if ($this->lastStuckPos === null) {
+            $this->lastStuckPos = $pos;
+            return false;
+        }
+        $dx = $pos->x - $this->lastStuckPos->x;
+        $dz = $pos->z - $this->lastStuckPos->z;
+        $moved = sqrt($dx * $dx + $dz * $dz);
+        $this->lastStuckPos = $pos;
+        if ($moved >= $this->stuckMinMove) {
+            return false; // 有位移，不算卡住
+        }
+
+        // 判定卡住：拉黑当前路线
+        if ($this->currentRouteId !== null) {
+            $this->routeBlacklist[$this->currentRouteId] = $now + $this->stuckBlacklistTicks;
+            // 限制容量：移除解禁时间最早的条目
+            while (count($this->routeBlacklist) > $this->stuckMaxBlacklist) {
+                $oldestId = null;
+                $oldestTick = PHP_INT_MAX;
+                foreach ($this->routeBlacklist as $id => $unlockTick) {
+                    if ($unlockTick < $oldestTick) {
+                        $oldestTick = $unlockTick;
+                        $oldestId = $id;
+                    }
+                }
+                if ($oldestId === null) break;
+                unset($this->routeBlacklist[$oldestId]);
+            }
+        }
+        if ($this->isDebug()) {
+            Server::getInstance()->getLogger()->info(
+                "[MEBSpawner-Route] 卡住，拉黑路线 {$this->currentRouteId} → 换路线重选 (moved={$moved})"
+            );
+        }
+
+        // 清干净，强制单体重选（排除列表在 tryStartReplaySolo 里生效）
+        $this->entity->clearActions();
+        $this->target = null;
+        $this->currentRouteId = null;
+        $this->forceSolo = true;
+        $this->state = self::ST_COOLDOWN;
+        $this->cooldown = $this->cooldownTicks;
+        return true;
+    }
+
+    /** 清理过期路线黑名单，返回当前仍有效的排除 ID 列表 */
+    private function activeBlacklist(): array
+    {
+        $now = Server::getInstance()->getTick();
+        foreach ($this->routeBlacklist as $id => $unlockTick) {
+            if ($unlockTick <= $now) {
+                unset($this->routeBlacklist[$id]);
+            }
+        }
+        return array_keys($this->routeBlacklist);
+    }
+
     /** 回退单体模式：协调器未启用时，自己先 pick 再 alignTo（保留旧行为） */
     private function tryStartReplaySolo(): void
     {
@@ -133,7 +240,8 @@ final class RouteReplayBehavior extends LearnedBehavior
         $picked = $this->matcher->pick(
             $this->groupKey,
             $pos->x, $pos->y, $pos->z,
-            $tpos->x, $tpos->y, $tpos->z
+            $tpos->x, $tpos->y, $tpos->z,
+            $this->stuckSwitchEnabled ? $this->activeBlacklist() : []
         );
         if ($picked === null) {
             return;
@@ -185,6 +293,11 @@ final class RouteReplayBehavior extends LearnedBehavior
     public function applyReplay(array $points, int $endpointIndex, Entity $target, string $routeId, float $score): void
     {
         $this->pending = false;
+        // 集中模式下协调器不知道本怪的黑名单：若选中的是被拉黑的路线，忽略本次结果，
+        // 保持 IDLE 等下一轮（届时 forceSolo 或重新报名会挑到别的路线）。
+        if ($this->stuckSwitchEnabled && in_array($routeId, $this->activeBlacklist(), true)) {
+            return;
+        }
         $actions = $this->buildActions($points, $endpointIndex);
         if (count($actions) < 2) {
             return; // 路线太短，保持基础行为
@@ -195,6 +308,9 @@ final class RouteReplayBehavior extends LearnedBehavior
         $this->target = $target;
         $this->currentRouteId = $routeId;
         $this->replayTicks = 0;
+        // 新路线开始，重置停滞采样
+        $this->lastStuckPos = null;
+        $this->stuckCheckCounter = $this->stuckCheckTicks;
         $this->state = self::ST_REPLAY;
 
         // 头顶状态：学习行为优先级高于基础行为，覆盖显示"寻路中"

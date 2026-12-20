@@ -19,6 +19,8 @@ use pocketmine\utils\Config;
 
 class Main extends PluginBase
 {
+    private const TPS = 20;
+
     private static ?Main $instance = null;
 
     private Config $config;
@@ -48,6 +50,13 @@ class Main extends PluginBase
     /** 集中协调器每 tick 最多处理的目标组数（削峰） */
     private int $phase3MaxGroupsPerTick = 8;
 
+    /** Phase 3 卡住自动换路线 */
+    private bool $phase3StuckSwitchEnabled = true;
+    private int $phase3StuckCheckTicks = 60;
+    private float $phase3StuckMinMove = 0.5;
+    private int $phase3StuckBlacklistTicks = 600;
+    private int $phase3StuckMaxBlacklist = 4;
+
     public function onEnable(): void
     {
         self::$instance = $this;
@@ -65,17 +74,19 @@ class Main extends PluginBase
         $this->getServer()->getCommandMap()->register("mebspawner", new SpawnCommand($this));
 
         // 启动刷怪调度
-        $checkInterval = max(1, (int)$this->config->get("check-interval", 20));
+        $checkInterval = $this->secondsToTicks("check-interval-seconds", "check-interval", 1.0);
         $globalLimit = max(0, (int)$this->config->get("global-limit", 200));
         $debug = (bool)$this->config->get("debug", false);
         $showRange = (bool)$this->config->get("show-range", true);
+        $orphanCleanup = (bool)$this->config->get("orphan-cleanup", true);
         $this->schedulerTask = new SpawnScheduler(
             $this->spawnPointManager,
             $this->mobFactory,
             $checkInterval,
             $globalLimit,
             $debug,
-            $showRange
+            $showRange,
+            $orphanCleanup
         );
         $this->getScheduler()->scheduleRepeatingTask($this->schedulerTask, 1);
 
@@ -89,6 +100,28 @@ class Main extends PluginBase
             "，学习: " . ($this->learnEnabled ? '开启' : '关闭') .
             "，轨迹录制: " . ($this->trajectoryEnabled ? '开启' : '关闭')
         );
+    }
+
+    /**
+     * 读取一个以「秒」为单位的配置项，转成内部 tick。
+     * 优先读新的 *-seconds 键；若不存在则兼容旧 tick 键（按 tick 原样返回）。
+     *
+     * @param string $path   配置路径，如 "learn.trajectory.sample-seconds"
+     * @param string $legacy 旧版 tick 键路径，如 "learn.trajectory.sample-ticks"
+     * @param float  $defaultSeconds 缺省秒数
+     * @param int    $minTicks 最小 tick 数（下限保护）
+     */
+    private function secondsToTicks(string $path, string $legacy, float $defaultSeconds, int $minTicks = 1): int
+    {
+        $seconds = $this->config->getNested($path, null);
+        if ($seconds !== null) {
+            return max($minTicks, (int)round((float)$seconds * self::TPS));
+        }
+        $old = $this->config->getNested($legacy, null);
+        if ($old !== null) {
+            return max($minTicks, (int)$old); // 旧配置本来就是 tick
+        }
+        return max($minTicks, (int)round($defaultSeconds * self::TPS));
     }
 
     /**
@@ -107,7 +140,13 @@ class Main extends PluginBase
         $this->initTrajectory($learnDebug);
 
         // 定时刷盘（TrajectoryStore 逐条 append 已实时写盘，这里只清缓冲计数）
-        $flushInterval = (int)$this->config->getNested("learn.flush-interval", 1200);
+        // 0 秒表示不定时刷；允许 0 故不走通用下限保护
+        $flushSeconds = $this->config->getNested("learn.flush-interval-seconds", null);
+        if ($flushSeconds !== null) {
+            $flushInterval = (int)round((float)$flushSeconds * self::TPS);
+        } else {
+            $flushInterval = (int)$this->config->getNested("learn.flush-interval", 1200); // 兼容旧 tick 键
+        }
         if ($flushInterval > 0) {
             $trajStore = $this->trajectoryStore;
             $this->getScheduler()->scheduleRepeatingTask(new ClosureTask(
@@ -136,10 +175,10 @@ class Main extends PluginBase
         $maxTraj = max(1, (int)$this->config->getNested("learn.trajectory.max-per-group", 200));
         $this->trajectoryStore = new TrajectoryStore($trajFile, $maxTraj, $learnDebug);
 
-        $sampleTicks = max(1, (int)$this->config->getNested("learn.trajectory.sample-ticks", 3));
+        $sampleTicks = $this->secondsToTicks("learn.trajectory.sample-seconds", "learn.trajectory.sample-ticks", 0.15);
         $observeRadius = max(0.0, (float)$this->config->getNested("learn.trajectory.observe-radius", 16.0));
-        $idleTimeout = max($sampleTicks + 1, (int)$this->config->getNested("learn.trajectory.idle-timeout", 60));
-        $maxDuration = max($idleTimeout + 1, (int)$this->config->getNested("learn.trajectory.max-duration", 600));
+        $idleTimeout = max($sampleTicks + 1, $this->secondsToTicks("learn.trajectory.idle-seconds", "learn.trajectory.idle-timeout", 3.0));
+        $maxDuration = max($idleTimeout + 1, $this->secondsToTicks("learn.trajectory.max-duration-seconds", "learn.trajectory.max-duration", 30.0));
         $minPoints = max(2, (int)$this->config->getNested("learn.trajectory.min-points", 5));
 
         $this->trajectoryRecorder = new TrajectoryRecorder(
@@ -174,11 +213,17 @@ class Main extends PluginBase
         $this->phase3Enabled = (bool)$this->config->getNested("learn.trajectory.phase3.enabled", false);
         $this->phase3Speed = max(0.1, (float)$this->config->getNested("learn.trajectory.phase3.speed", 1.0));
         $this->phase3JumpHeight = max(0.1, (float)$this->config->getNested("learn.trajectory.phase3.jump-height", 0.5));
-        $this->phase3CheckInterval = max(1, (int)$this->config->getNested("learn.trajectory.phase3.check-interval", 20));
-        $this->phase3Cooldown = max(1, (int)$this->config->getNested("learn.trajectory.phase3.cooldown", 60));
+        $this->phase3CheckInterval = $this->secondsToTicks("learn.trajectory.phase3.check-interval-seconds", "learn.trajectory.phase3.check-interval", 1.0);
+        $this->phase3Cooldown = $this->secondsToTicks("learn.trajectory.phase3.cooldown-seconds", "learn.trajectory.phase3.cooldown", 3.0);
         $this->phase3WaypointSpacing = max(0.5, (float)$this->config->getNested("learn.trajectory.phase3.waypoint-spacing", 2.5));
         $this->phase3MaxWaypoints = max(2, (int)$this->config->getNested("learn.trajectory.phase3.max-waypoints", 8));
         $this->phase3MaxGroupsPerTick = max(1, (int)$this->config->getNested("learn.trajectory.phase3.max-groups-per-tick", 8));
+        // 卡住自动换路线
+        $this->phase3StuckSwitchEnabled = (bool)$this->config->getNested("learn.trajectory.phase3.stuck-switch.enabled", true);
+        $this->phase3StuckCheckTicks = $this->secondsToTicks("learn.trajectory.phase3.stuck-switch.check-seconds", "learn.trajectory.phase3.stuck-switch.check-ticks", 3.0, 20);
+        $this->phase3StuckMinMove = max(0.05, (float)$this->config->getNested("learn.trajectory.phase3.stuck-switch.min-move", 0.5));
+        $this->phase3StuckBlacklistTicks = $this->secondsToTicks("learn.trajectory.phase3.stuck-switch.blacklist-seconds", "learn.trajectory.phase3.stuck-switch.blacklist-ticks", 30.0, 0);
+        $this->phase3StuckMaxBlacklist = max(1, (int)$this->config->getNested("learn.trajectory.phase3.stuck-switch.max-blacklist", 4));
 
         // Phase 3 集中协调器：目标驱动，同目标同方向共享一次轨迹筛选（可选关闭回退到单体模式）
         $coordinated = (bool)$this->config->getNested("learn.trajectory.phase3.coordinated", true);
@@ -293,6 +338,31 @@ class Main extends PluginBase
     public function getPhase3MaxGroupsPerTick(): int
     {
         return $this->phase3MaxGroupsPerTick;
+    }
+
+    public function isPhase3StuckSwitchEnabled(): bool
+    {
+        return $this->phase3StuckSwitchEnabled;
+    }
+
+    public function getPhase3StuckCheckTicks(): int
+    {
+        return $this->phase3StuckCheckTicks;
+    }
+
+    public function getPhase3StuckMinMove(): float
+    {
+        return $this->phase3StuckMinMove;
+    }
+
+    public function getPhase3StuckBlacklistTicks(): int
+    {
+        return $this->phase3StuckBlacklistTicks;
+    }
+
+    public function getPhase3StuckMaxBlacklist(): int
+    {
+        return $this->phase3StuckMaxBlacklist;
     }
 
     public function getRouteCoordinator(): ?RouteCoordinator

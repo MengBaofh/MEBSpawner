@@ -1,14 +1,19 @@
 # MEBSpawner 全局配置
 # 刷怪点数据保存在 spawn_points.yml
 
-# 维护检查间隔（tick，20 tick = 1 秒）：血条刷新、越界检查、范围粒子
-check-interval: 20
+# 维护检查间隔（秒）：血条刷新、越界检查、范围粒子
+check-interval-seconds: 1
 
 # 全局刷怪总数上限（0 表示不限制）
 global-limit: 200
 
 # 是否在刷怪点周围绘制粒子圆环标识范围
 show-range: true
+
+# 是否清理重启后失联的旧怪：旧版本刷出的怪会存盘，重启后加载回来却不再受控；
+# 开启后按「刷怪点半径内 + 带本插件血条 + 不受控」识别并清理，让调度器重新刷满。
+# 升级后建议保持开启；确认已无历史遗留旧怪后可关闭以省去这项扫描。
+orphan-cleanup: true
 
 # 是否在控制台输出刷怪调试信息
 debug: false
@@ -18,8 +23,8 @@ debug: false
 learn:
   # 学习总开关（同时控制轨迹录制与 Phase 3 重放；默认开启）
   enabled: true
-  # 定时刷盘间隔（tick），0 表示不定时刷（逐条 append 已实时写盘）
-  flush-interval: 1200
+  # 定时刷盘间隔（秒），0 表示不定时刷（逐条 append 已实时写盘）
+  flush-interval-seconds: 60
   # 是否输出采集调试日志
   debug: false
 
@@ -28,14 +33,14 @@ learn:
   trajectory:
     # 是否开启轨迹录制
     enabled: true
-    # 路点采样间隔（tick，3≈0.15秒一个点，越小越精细但数据量越大）
-    sample-ticks: 3
+    # 路点采样间隔（秒，越小越精细但数据量越大）
+    sample-seconds: 0.15
     # 观察半径（格）：玩家距刷怪点 半径+此值 以内才录制
     observe-radius: 16.0
-    # 静止多久结束一条轨迹（tick，60=3秒）
-    idle-timeout: 60
-    # 单条轨迹最长时长（tick，600=30秒）
-    max-duration: 600
+    # 静止多久结束一条轨迹（秒）
+    idle-seconds: 3
+    # 单条轨迹最长时长（秒）
+    max-duration-seconds: 30
     # 少于此路点数的轨迹不落盘（过滤无效轨迹）
     min-points: 5
     # 每个分组在内存中保留的最近轨迹数（落盘 JSONL 不受此限制）
@@ -63,10 +68,10 @@ learn:
       speed: 1.0
       # 跳跃起跳速度（复刻上高台）
       jump-height: 0.5
-      # 检测目标间隔（tick，20=1秒）
-      check-interval: 20
-      # 一轮路线跑完后的冷却（tick，60=3秒）
-      cooldown: 60
+      # 检测目标间隔（秒）
+      check-interval-seconds: 1
+      # 一轮路线跑完后的冷却（秒）
+      cooldown-seconds: 3
       # 路点聚合间距（格）：越大动作越少、路线越粗糙
       waypoint-spacing: 2.5
       # 单条路线最多生成几个移动动作（动作队列容量上限）
@@ -76,3 +81,15 @@ learn:
       coordinated: true
       # 集中调度每 tick 最多处理多少个目标组（削峰，防止单 tick 计算尖峰）
       max-groups-per-tick: 8
+
+      # 卡住自动换路线：长时间原地不动（够不到/地形卡死）时，把当前路线拉黑并换一条重选
+      stuck-switch:
+        enabled: true
+        # 每多少秒采样一次位置
+        check-seconds: 3
+        # check-seconds 内水平位移小于此值视为停滞（格）
+        min-move: 0.5
+        # 失败路线排除时长（秒）
+        blacklist-seconds: 30
+        # 最多同时排除几条路线（防止样本耗尽导致无路可走）
+        max-blacklist: 4

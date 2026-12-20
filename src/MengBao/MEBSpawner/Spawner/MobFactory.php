@@ -32,6 +32,12 @@ final class MobFactory
         'squid' => Squid::class,
     ];
 
+    /** 供调度器识别失联旧怪时使用（只读） */
+    public static function getVanillaMap(): array
+    {
+        return self::VANILLA;
+    }
+
     /**
      * 在刷怪点范围内生成一个生物
      */
@@ -61,6 +67,11 @@ final class MobFactory
         if ($entity === null) {
             return null;
         }
+
+        // 不让刷怪点生成的生物随区块存盘：重启后不加载，由调度器按各点重新刷满。
+        // 否则实体存盘后重启会加载回来，但内存中的 $spawned 归属表已清空，
+        // 导致这些旧怪脱离越界/清场/数量上限的控制。
+        $entity->setCanSaveWithChunk(false);
 
         // 自定义 AI 刷怪点的行为由本插件决定挂载；MEBMobAI 只提供接口与实现
         $this->attachBaseBehavior($entity, $point);
@@ -221,7 +232,12 @@ final class MobFactory
             $plugin->getPhase3Cooldown(),
             400,
             $plugin->getPhase3WaypointSpacing(),
-            $plugin->getPhase3MaxWaypoints()
+            $plugin->getPhase3MaxWaypoints(),
+            $plugin->isPhase3StuckSwitchEnabled(),
+            $plugin->getPhase3StuckCheckTicks(),
+            $plugin->getPhase3StuckMinMove(),
+            $plugin->getPhase3StuckBlacklistTicks(),
+            $plugin->getPhase3StuckMaxBlacklist()
         );
         $entity->addBehavior($behavior, 20);
     }
